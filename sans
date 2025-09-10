@@ -1,0 +1,602 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Oblivion Sans — Undertale-style Boss Fight</title>
+<style>
+  :root{
+    --bg:#070607;
+    --panel:#0b0b0d;
+    --text:#e9e9ea;
+    --accent:#e03b3b;
+    --muted:#9aa0a6;
+  }
+  html,body{height:100%;margin:0;background:linear-gradient(180deg,#040405 0%,#070607 100%);font-family: "Press Start 2P", monospace, system-ui, -apple-system, Roboto, sans-serif;color:var(--text)}
+  .wrap{display:flex;height:100vh;align-items:center;justify-content:center;gap:18px;padding:18px;box-sizing:border-box}
+  .game{
+    width:920px;
+    max-width:95vw;
+    display:flex;
+    gap:14px;
+    align-items:flex-start;
+  }
+  canvas{background: #000; image-rendering: pixelated; border-radius:6px; box-shadow: 0 10px 40px rgba(0,0,0,0.7); border:4px solid #040405;}
+  .ui{
+    width:260px;
+    padding:12px;
+    background:linear-gradient(180deg,var(--panel),#050506);
+    border-radius:10px;
+    box-shadow:0 8px 20px rgba(0,0,0,0.6);
+    display:flex;flex-direction:column;gap:12px;
+  }
+  .title{font-size:13px;font-weight:700;color:var(--text);letter-spacing:1px}
+  .hpbar{height:14px;background:#111;border:2px solid #060606;border-radius:8px;overflow:hidden}
+  .hpfill{height:100%;background:linear-gradient(90deg,var(--accent),#ff8b8b);width:100%}
+  .small{font-size:11px;color:var(--muted)}
+  .btn{background:#0f0f11;border:1px solid #161619;padding:8px;border-radius:8px;color:var(--text);cursor:pointer;font-size:12px}
+  label.file{display:inline-block;padding:8px;background:#0f0f11;border-radius:6px;border:1px dashed #222;color:var(--muted);cursor:pointer;font-size:12px}
+  .center{display:flex;align-items:center;gap:8px}
+  .dialog{height:110px;background:#030303;border-radius:6px;padding:8px;color:#dfe7ff;overflow:auto;font-size:12px;border:1px solid rgba(255,255,255,0.02)}
+  .credits{font-size:10px;color:var(--muted)}
+  .hint{font-size:11px;color:#cfcfcf}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="game">
+    <canvas id="game" width="600" height="480"></canvas>
+
+    <div class="ui">
+      <div class="title">OBLIVION SANS — BATTLE</div>
+      <div>
+        <div class="small">Boss HP</div>
+        <div class="hpbar"><div id="bossHP" class="hpfill"></div></div>
+        <div class="small" style="margin-top:6px">Player HP</div>
+        <div class="hpbar"><div id="playerHP" class="hpfill" style="background:linear-gradient(90deg,#ffef7a,#ffd27f)"></div></div>
+      </div>
+
+      <div class="dialog" id="dialog">A dark void whispers...</div>
+
+      <div class="center">
+        <button id="start" class="btn">Start Fight</button>
+        <button id="restart" class="btn">Restart</button>
+      </div>
+
+      <div class="center">
+        <label class="file">Load Music <input id="music" type="file" accept="audio/*" style="display:none"></label>
+        <button id="mute" class="btn">Mute</button>
+      </div>
+
+      <div class="hint">Controls: Arrow keys / WASD to move the heart • Z to Dash • X to Attack (timing)</div>
+      <div class="credits">Built for play/testing. Replace art and audio to customize.</div>
+    </div>
+  </div>
+</div>
+
+<script>
+/*
+ Undertale-style boss fight (single-file)
+ - Soul-box centered, three escalating phases, dialogue, attacks, timing attack
+ - Copy to Glitch index.html or open local
+*/
+
+// Canvas + rendering
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d');
+ctx.imageSmoothingEnabled = false;
+
+const W = canvas.width, H = canvas.height;
+
+// UI elements
+const bossHPFill = document.getElementById('bossHP');
+const playerHPFill = document.getElementById('playerHP');
+const dialog = document.getElementById('dialog');
+const startBtn = document.getElementById('start');
+const restartBtn = document.getElementById('restart');
+const musicInput = document.getElementById('music');
+const muteBtn = document.getElementById('mute');
+
+let audio = new Audio();
+let musicOn = true;
+muteBtn.addEventListener('click', ()=>{ musicOn = !musicOn; audio.muted = !musicOn; muteBtn.textContent = musicOn ? 'Mute' : 'Unmute' });
+
+musicInput.addEventListener('change', (e)=>{
+  const f = e.target.files[0];
+  if(!f) return;
+  audio.src = URL.createObjectURL(f);
+  audio.loop = true;
+  audio.volume = 0.6;
+  if(musicOn) audio.play();
+});
+
+// Game state
+let running = false;
+let lastTime = 0;
+let keys = {};
+let frame = 0;
+
+// Soul-box (battle area)
+const box = {x: 120, y: 70, w: 360, h: 300}; // where the soul moves
+
+// Player (soul)
+const player = {
+  x: box.x + box.w/2,
+  y: box.y + box.h - 36,
+  size: 14,
+  speed: 190,
+  hp: 92,
+  maxHp: 92,
+  invuln: 0,
+  dash: {cooldown:0}
+};
+
+// Boss (Oblivion Sans)
+const boss = {
+  hp: 1200,
+  maxHp: 1200,
+  phase: 0,
+  timer: 0,
+  angry:false,
+  stunned: 0,
+  alive:true
+};
+
+// Attacks arrays
+let projectiles = [];
+let particles = [];
+
+// Input
+window.addEventListener('keydown', e => { keys[e.key.toLowerCase()] = true; });
+window.addEventListener('keyup', e => { keys[e.key.toLowerCase()] = false; });
+
+// Utility
+function clamp(v,a,b){ return Math.max(a,Math.min(b,v)); }
+function rand(a,b){ return Math.random()*(b-a)+a; }
+function angleTo(x1,y1,x2,y2){ return Math.atan2(y2-y1, x2-x1); }
+
+// Dialogue helper
+let dialogQueue = [];
+function pushDialog(text, duration = 2200){
+  dialogQueue.push({text, time: duration});
+}
+function tickDialog(dt){
+  if(!dialogQueue.length) return;
+  const cur = dialogQueue[0];
+  cur.time -= dt*1000;
+  dialog.innerText = cur.text;
+  if(cur.time <= 0) dialogQueue.shift();
+  if(!dialogQueue.length) dialog.innerText = '';
+}
+
+// Start/restart handlers
+startBtn.addEventListener('click', ()=>{
+  if(!running) startFight();
+});
+restartBtn.addEventListener('click', ()=>{
+  resetGame();
+});
+
+// Reset / start
+function resetGame(){
+  running = false;
+  player.x = box.x + box.w/2; player.y = box.y + box.h - 36; player.hp = player.maxHp; player.invuln = 0; player.dash.cooldown = 0;
+  boss.hp = boss.maxHp; boss.phase = 0; boss.timer = 0; boss.angry = false; boss.stunned = 0; boss.alive = true;
+  projectiles = []; particles = []; dialogQueue = [];
+  updateUI();
+  draw(); 
+  audio.pause(); audio.currentTime = 0;
+}
+function startFight(){
+  if(audio.src && musicOn) audio.play();
+  running = true;
+  lastTime = performance.now();
+  pushDialog("...you should not have come here.", 2500);
+  boss.phase = 1;
+  boss.timer = 0;
+  requestAnimationFrame(loop);
+}
+
+// Update UI bar widths
+function updateUI(){
+  bossHPFill.style.width = (clamp(boss.hp,0,boss.maxHp)/boss.maxHp*100) + '%';
+  playerHPFill.style.width = (clamp(player.hp,0,player.maxHp)/player.maxHp*100) + '%';
+}
+
+// Projectile constructor helpers
+function spawnProjectile(p){
+  projectiles.push(p);
+}
+function spawnParticle(x,y,vx,vy,life,color){
+  particles.push({x,y,vx,vy,life,color});
+}
+
+// Boss behaviours per phase
+function bossAI(dt){
+  if(boss.stunned > 0){ boss.stunned -= dt; return; }
+  boss.timer += dt;
+
+  // phase transitions
+  if(boss.phase === 1 && boss.hp <= boss.maxHp * 0.66){ boss.phase = 2; boss.timer = 0; pushDialog("You're more stubborn than I thought.", 2200); boss.stunned = 0.6; }
+  if(boss.phase === 2 && boss.hp <= boss.maxHp * 0.33){ boss.phase = 3; boss.timer = 0; pushDialog("All things end. I'll erase you.", 2400); boss.stunned = 0.9; }
+
+  if(boss.phase === 1){
+    // slow patterned bones
+    if(boss.timer > 1.0){
+      boss.timer = 0;
+      let count = 7;
+      for(let i=0;i<count;i++){
+        const t = i/(count-1);
+        const px = box.x + t*box.w;
+        spawnProjectile({type:'bone', x:px, y: box.y-20, vx:0, vy: rand(100,170), life: 6, size:8});
+      }
+    }
+  } else if(boss.phase === 2){
+    // faster bones + moving shift
+    if(boss.timer > 0.85){
+      boss.timer = 0;
+      // arc
+      const center = box.x + box.w/2;
+      for(let i=0;i<10;i++){
+        const a = -0.9 + i*(1.8/9);
+        const px = center + Math.cos(a)*200;
+        const py = box.y - 50 + Math.sin(a)*40;
+        const ang = angleTo(px,py, player.x, player.y);
+        spawnProjectile({type:'boneFast', x:px, y:py, vx: Math.cos(ang)*rand(170,250), vy: Math.sin(ang)*rand(170,250), life:5, size:6});
+      }
+    }
+    // glitch squares occasionally
+    if(Math.random() < 0.015) spawnGlitchGrid();
+  } else if(boss.phase === 3){
+    // relentless homing shards + beams
+    if(boss.timer > 0.6){
+      boss.timer = 0;
+      const n = 6;
+      for(let i=0;i<n;i++){
+        const angle = rand(0,Math.PI*2);
+        spawnProjectile({type:'shard', x: box.x + box.w/2 + Math.cos(angle)*120, y: box.y + box.h/2 + Math.sin(angle)*80, vx: Math.cos(angle)*rand(220,320), vy: Math.sin(angle)*rand(220,320), life:6, size:7});
+      }
+    }
+    if(Math.random() < 0.01) spawnRedSweep();
+  }
+}
+
+// Special attacks
+function spawnGlitchGrid(){
+  // spawn a grid of slow glitch blocks that flash and then explode into shards
+  const cols = 4, rows = 3;
+  const w = box.w/cols, h = box.h/rows;
+  for(let r=0;r<rows;r++){
+    for(let c=0;c<cols;c++){
+      const gx = box.x + c*w + w/2;
+      const gy = box.y + r*h + h/2;
+      spawnProjectile({type:'glitchBlock', x: gx, y: gy, life: 2.0, timer: 0, size: Math.min(w,h)-10});
+    }
+  }
+}
+function spawnRedSweep(){
+  // wipe beams from left or right
+  const fromLeft = Math.random() < 0.5;
+  spawnProjectile({type:'beam', x: fromLeft ? box.x-40 : box.x+box.w+40, y: box.y + rand(40, box.h-40), vx: fromLeft ? 420 : -420, vy: 0, life: 1.2, size: 20});
+}
+
+// Update projectiles and collisions
+function updateProjectiles(dt){
+  for(let i=projectiles.length-1;i>=0;i--){
+    const p = projectiles[i];
+    p.life -= dt;
+    // movement by type
+    if(p.type === 'bone' || p.type === 'boneFast' || p.type === 'shard'){
+      p.x += (p.vx || 0) * dt;
+      p.y += (p.vy || 0) * dt;
+      p.vy = (p.vy||0) + 200*dt; // gravity-ish
+    } else if(p.type === 'glitchBlock'){
+      p.timer = (p.timer||0) + dt;
+      if(p.timer > p.life){
+        // explode into shards
+        const burst = 8;
+        for(let k=0;k<burst;k++){
+          const ang = rand(0, Math.PI*2);
+          spawnProjectile({type:'shard', x: p.x + rand(-6,6), y: p.y + rand(-6,6), vx: Math.cos(ang)*rand(120,360), vy: Math.sin(ang)*rand(120,360), life: 4, size:6});
+        }
+        projectiles.splice(i,1);
+        continue;
+      }
+    } else if(p.type === 'beam'){
+      p.x += p.vx * dt;
+      // beams hurt whole vertical slice
+    }
+
+    // projectiles hitting player (only inside box)
+    // player collision only while inside box
+    if(player.invuln <= 0 && p.life > 0){
+      // simple AABB collision
+      const px = player.x - player.size/2, py = player.y - player.size/2, pw = player.size, ph = player.size;
+      if(p.type === 'beam'){
+        // beam is a wide rectangle
+        const bx = p.x - p.size/2, by = p.y - 40, bw = p.size, bh = 80;
+        if(rectIntersect(px,py,pw,ph, bx,by,bw,bh) && pointInBox(player.x,player.y)){
+          damagePlayer(p.type === 'beam' ? 22 : 8);
+          p.life = Math.min(p.life, 0.03); // beam shortens
+        }
+      } else {
+        // circular or square projectile
+        const bx = p.x - (p.size||6)/2, by = p.y - (p.size||6)/2, bw = (p.size||6), bh = (p.size||6);
+        if(rectIntersect(px,py,pw,ph, bx,by,bw,bh) && pointInBox(player.x,player.y)){
+          // more dangerous in later phases
+          const dmg = (boss.phase >= 3 && p.type === 'shard') ? 18 : (p.type === 'boneFast' ? 12 : 8);
+          damagePlayer(dmg);
+          // knockback small burst
+          player.x += (player.x < p.x) ? -8 : 8;
+          player.invuln = 0.6;
+          // particle
+          for(let k=0;k<8;k++) spawnParticle(player.x+rand(-4,4), player.y+rand(-4,4), rand(-120,120), rand(-200,20), 0.6, '#ffb3b3');
+          projectiles.splice(i,1);
+          continue;
+        }
+      }
+    }
+
+    // remove expired
+    if(p.life <= 0) projectiles.splice(i,1);
+  }
+}
+
+// Player damage
+function damagePlayer(amount){
+  player.hp -= amount;
+  if(player.hp <= 0){
+    player.hp = 0;
+    player.invuln = 999;
+    running = false;
+    pushDialog("...you were erased.", 3000);
+    setTimeout(()=>{ alert("You were erased by Oblivion Sans. Refresh to try again."); }, 200);
+  }
+  player.invuln = 0.6;
+  updateUI();
+}
+
+// Helpers
+function rectIntersect(x1,y1,w1,h1, x2,y2,w2,h2){
+  return !(x1 + w1 < x2 || x1 > x2 + w2 || y1 + h1 < y2 || y1 > y2 + h2);
+}
+function pointInBox(px,py){
+  return px > box.x && px < box.x+box.w && py > box.y && py < box.y+box.h;
+}
+
+// Attack mechanic (timing window)
+let attackCooldown = 0;
+function tryAttack(){
+  if(attackCooldown > 0) return;
+  attackCooldown = 0.8; // small cooldown
+  // Check if boss is stunned window and player is in box center area — in Undertale attacks are separate, here we implement a timing mini-game
+  const center = {x: box.x + box.w/2, y: box.y + box.h/2, r: 140};
+  // If player is inside center area, stronger hit
+  const dx = player.x - center.x, dy = player.y - center.y;
+  const dist = Math.hypot(dx,dy);
+  const baseDamage = 32;
+  let dmg = baseDamage;
+  if(dist < 40) dmg *= 1.6;
+  if(boss.phase === 3) dmg *= 0.9;
+  boss.hp -= Math.round(dmg);
+  // spawn impact particles and small stun chance
+  for(let i=0;i<18;i++) spawnParticle(box.x + box.w/2 + rand(-12,12), box.y + box.h/2 + rand(-12,12), rand(-260,260), rand(-320,20), 0.8, '#ffd27f');
+  if(Math.random() < 0.25) { boss.stunned = 0.7; pushDialog("...stunned.", 900); }
+  updateUI();
+  if(boss.hp <= 0 && boss.alive){
+    boss.alive = false;
+    running = false;
+    pushDialog("The void collapses... You won.", 3000);
+    setTimeout(()=>{ alert("You defeated Oblivion Sans!"); }, 250);
+  }
+}
+
+// Particles update
+function updateParticles(dt){
+  for(let i=particles.length-1;i>=0;i--){
+    const p=particles[i];
+    p.life -= dt;
+    p.x += p.vx * dt;
+    p.y += p.vy * dt;
+    p.vy += 600*dt;
+    if(p.life <= 0) particles.splice(i,1);
+  }
+}
+
+// Player update
+function updatePlayer(dt){
+  // movement inside box only
+  let mvx=0, mvy=0;
+  if(keys['arrowleft']||keys['a']) mvx -= 1;
+  if(keys['arrowright']||keys['d']) mvx += 1;
+  if(keys['arrowup']||keys['w']) mvy -= 1;
+  if(keys['arrowdown']||keys['s']) mvy += 1;
+  const norm = Math.hypot(mvx,mvy) || 1;
+  let sp = player.speed;
+  if(keys['z'] && player.dash.cooldown <= 0 && player.invuln <= 0){
+    // dash
+    player.invuln = 0.28;
+    player.dash.cooldown = 1.0;
+    sp *= 3.2;
+    // small dash particles
+    for(let k=0;k<10;k++) spawnParticle(player.x + rand(-4,4), player.y + rand(-4,4), rand(-240,240), rand(-120,120), 0.5, '#fff5d6');
+  }
+  player.x += (mvx/norm) * sp * dt;
+  player.y += (mvy/norm) * sp * dt;
+  // clamp into box
+  player.x = clamp(player.x, box.x + player.size/2, box.x + box.w - player.size/2);
+  player.y = clamp(player.y, box.y + player.size/2, box.y + box.h - player.size/2);
+  if(player.invuln > 0) player.invuln -= dt;
+  if(player.dash.cooldown > 0) player.dash.cooldown -= dt;
+
+  // Attack key (X)
+  if((keys['x'] || keys[' ']) && attackCooldown <= 0){
+    tryAttack();
+  }
+  if(attackCooldown > 0) attackCooldown -= dt;
+}
+
+// Render visuals with retro pixel vibe
+function draw(){
+  // clear
+  ctx.fillStyle = '#020204';
+  ctx.fillRect(0,0,W,H);
+
+  // background subtle grid
+  ctx.save();
+  ctx.fillStyle = '#050507';
+  for(let y=0;y<H;y+=24){
+    ctx.fillRect(0,y, W, 0.5);
+  }
+  ctx.restore();
+
+  // battle box border and background
+  ctx.save();
+  // box background
+  ctx.fillStyle = '#0b0b0c';
+  ctx.fillRect(box.x, box.y, box.w, box.h);
+  // inner vignette
+  const g = ctx.createLinearGradient(box.x, box.y, box.x, box.y + box.h);
+  g.addColorStop(0, 'rgba(255,255,255,0.02)');
+  g.addColorStop(1, 'rgba(0,0,0,0.06)');
+  ctx.fillStyle = g; ctx.fillRect(box.x, box.y, box.w, box.h);
+
+  // border
+  ctx.strokeStyle = '#e6e6e6';
+  ctx.lineWidth = 2;
+  ctx.strokeRect(box.x-2, box.y-2, box.w+4, box.h+4);
+  ctx.restore();
+
+  // boss portrait / head (simple but ominous)
+  ctx.save();
+  const headX = box.x + box.w/2, headY = box.y - 36;
+  // shadow
+  ctx.fillStyle = 'rgba(0,0,0,0.6)';
+  ctx.beginPath(); ctx.ellipse(headX+6, headY+50, 120, 36, 0, 0, Math.PI*2); ctx.fill();
+  // skull
+  ctx.fillStyle = boss.stunned > 0 ? '#ffffff' : '#e9e9ea';
+  ctx.beginPath(); ctx.ellipse(headX, headY, 62, 48, 0, 0, Math.PI*2); ctx.fill();
+  // left eye
+  ctx.fillStyle = boss.stunned > 0 ? '#7fffd4' : '#111';
+  ctx.beginPath(); ctx.ellipse(headX-24, headY-10, 12, 14, 0, 0, Math.PI*2); ctx.fill();
+  // right eye (red when angry)
+  ctx.fillStyle = boss.angry ? (Math.sin(frame/6) > 0 ? '#ff4d4d' : '#ffbebe') : '#111';
+  ctx.beginPath(); ctx.ellipse(headX+26, headY-8, boss.phase>=3?20:14, boss.phase>=3?22:18, 0, 0, Math.PI*2); ctx.fill();
+  // teeth lines
+  ctx.strokeStyle = '#0b0b0c'; ctx.lineWidth = 2;
+  for(let i=-28;i<=28;i+=12){ ctx.beginPath(); ctx.moveTo(headX+i, headY+6); ctx.lineTo(headX+i, headY+18); ctx.stroke(); }
+  ctx.restore();
+
+  // draw projectiles
+  projectiles.forEach(p=>{
+    if(p.type === 'bone' || p.type === 'boneFast'){
+      ctx.fillStyle = '#dfe6ff';
+      ctx.fillRect(p.x-4, p.y-8, 8, 16);
+      ctx.fillStyle = '#b7c9ff';
+      ctx.fillRect(p.x-3, p.y-6, 6, 12);
+    } else if(p.type === 'shard'){
+      ctx.fillStyle = '#ffd27f';
+      ctx.beginPath(); ctx.moveTo(p.x, p.y-5); ctx.lineTo(p.x+5, p.y); ctx.lineTo(p.x, p.y+5); ctx.lineTo(p.x-5, p.y); ctx.fill();
+    } else if(p.type === 'glitchBlock'){
+      ctx.fillStyle = (Math.sin(frame/6) > 0) ? '#ff7b7b' : '#7fffd4';
+      ctx.fillRect(p.x - p.size/2, p.y - p.size/2, p.size, p.size);
+    } else if(p.type === 'beam'){
+      ctx.fillStyle = 'rgba(255,64,64,0.9)';
+      ctx.fillRect(p.x - p.size/2, p.y - 40, p.size, 80);
+    }
+  });
+
+  // particles
+  particles.forEach(p=>{
+    ctx.fillStyle = p.color || '#fff';
+    ctx.fillRect(p.x-1, p.y-1, 3, 3);
+  });
+
+  // draw player soul (heart)
+  ctx.save();
+  const pulse = 1 + Math.sin(frame/6) * 0.06;
+  ctx.translate(player.x, player.y);
+  ctx.scale(pulse, pulse);
+  // little stroke when invuln
+  if(player.invuln > 0){
+    ctx.fillStyle = '#ffd27f';
+  } else {
+    ctx.fillStyle = '#ff6b6b';
+  }
+  // draw pixel heart-ish shape
+  ctx.beginPath();
+  ctx.moveTo(-6, 0);
+  ctx.bezierCurveTo(-12, -10, -6, -18, 0, -12);
+  ctx.bezierCurveTo(6, -18, 12, -10, 6, 0);
+  ctx.lineTo(0, 12);
+  ctx.closePath();
+  ctx.fill();
+  ctx.restore();
+
+  // HUD text
+  ctx.fillStyle = '#cfcfcf';
+  ctx.font = '12px monospace';
+  ctx.fillText('Phase: ' + boss.phase, 10, H - 18);
+  ctx.fillText('HP: ' + Math.max(0, Math.round(boss.hp)) + ' / ' + boss.maxHp, 120, H - 18);
+
+  // dialog shown in UI; also render subtitle floating optionally
+  ctx.fillStyle = 'rgba(255,255,255,0.02)';
+  ctx.fillRect(0, H-36, W, 36);
+
+  frame++;
+}
+
+// Main loop
+function loop(ts){
+  if(!running) return;
+  const dt = Math.min(0.033, (ts - lastTime)/1000);
+  lastTime = ts;
+
+  // updates
+  bossAI(dt);
+  updateProjectiles(dt);
+  updateParticles(dt);
+  updatePlayer(dt);
+  tickDialog(dt);
+
+  // boss enrages slowly if low hp
+  boss.angry = boss.hp < boss.maxHp * 0.5;
+  if(boss.angry) boss.hp -= 2 * dt; // slight DOT to increase pressure
+  updateUI();
+
+  draw();
+  // spawn occasional ambient particles at boss area
+  if(Math.random() < 0.02) spawnParticle(box.x+box.w/2 + rand(-40,40), box.y - 18 + rand(-10,10), rand(-20,20), rand(-40,-2), 1.1, '#7fffd4');
+
+  // continue
+  requestAnimationFrame(loop);
+}
+
+// initial draw
+resetGame();
+draw();
+
+// Hook attack key (X) - we use key events already in updatePlayer but allow direct mapping
+window.addEventListener('keydown', e=>{
+  if(!running) return;
+  const k = e.key.toLowerCase();
+  if(k === 'x' || k === ' '){
+    // handled each frame; prevent default page scroll
+    e.preventDefault();
+  }
+});
+
+// Expose a quick test spawn for debugging (optional)
+window.spawnTest = ()=>{
+  spawnGlitchGrid();
+};
+
+// When page loads, show initial instructions in dialog
+pushDialog("You enter the void... A presence watches.", 3200);
+pushDialog("Oblivion Sans: '...i will erase what you love.'", 3000);
+
+// Auto-start choice commented out: user should press Start
+// startFight();
+</script>
+</body>
+</html>
